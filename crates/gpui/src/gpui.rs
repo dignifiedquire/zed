@@ -354,6 +354,19 @@ pub struct GpuSpecs {
     pub driver_info: String,
     /// How the GPU imports video frames from DMA-BUFs, or `None` where it does not.
     pub dma_buf: Option<DmaBufImport>,
+    /// How the GPU draws video frames in shared Direct3D 11 textures, or `None` where it does
+    /// not.
+    #[cfg(target_os = "windows")]
+    pub d3d11: Option<D3D11Import>,
+}
+
+/// What a GPU draws of video frames in shared Direct3D 11 textures.
+#[cfg(target_os = "windows")]
+#[derive(Default, Debug, serde::Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+pub struct D3D11Import {
+    /// The locally unique id of the adapter the window draws on, its high part above its low
+    /// part. A producer makes its textures on this adapter, as another may not share them.
+    pub adapter_luid: i64,
 }
 
 /// What a GPU imports of DMA-BUF video frames.

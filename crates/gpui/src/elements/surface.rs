@@ -17,6 +17,16 @@ pub enum SurfaceSource {
     /// A video frame in DMA-BUFs.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     DmaBuf(std::sync::Arc<crate::DmaBufFrame>),
+    /// A video frame in a shared Direct3D 11 texture.
+    #[cfg(target_os = "windows")]
+    D3D11(std::sync::Arc<crate::D3D11Frame>),
+}
+
+#[cfg(target_os = "windows")]
+impl From<std::sync::Arc<crate::D3D11Frame>> for SurfaceSource {
+    fn from(value: std::sync::Arc<crate::D3D11Frame>) -> Self {
+        SurfaceSource::D3D11(value)
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -40,7 +50,8 @@ pub struct Surface {
             target_os = "macos",
             target_os = "ios",
             target_os = "linux",
-            target_os = "freebsd"
+            target_os = "freebsd",
+            target_os = "windows"
         )),
         allow(dead_code)
     )]
@@ -55,7 +66,8 @@ pub struct Surface {
     target_os = "macos",
     target_os = "ios",
     target_os = "linux",
-    target_os = "freebsd"
+    target_os = "freebsd",
+    target_os = "windows"
 ))]
 pub fn surface(source: impl Into<SurfaceSource>) -> Surface {
     Surface {
@@ -126,7 +138,8 @@ impl Element for Surface {
                 target_os = "macos",
                 target_os = "ios",
                 target_os = "linux",
-                target_os = "freebsd"
+                target_os = "freebsd",
+                target_os = "windows"
             )),
             allow(unused_variables)
         )]
@@ -138,7 +151,8 @@ impl Element for Surface {
                 target_os = "macos",
                 target_os = "ios",
                 target_os = "linux",
-                target_os = "freebsd"
+                target_os = "freebsd",
+                target_os = "windows"
             )),
             allow(unused_variables)
         )]
@@ -149,7 +163,8 @@ impl Element for Surface {
             target_os = "macos",
             target_os = "ios",
             target_os = "linux",
-            target_os = "freebsd"
+            target_os = "freebsd",
+            target_os = "windows"
         ))]
         {
             let buffer_size = match &self.source {
@@ -162,6 +177,8 @@ impl Element for Surface {
                 SurfaceSource::DmaBuf(frame) => {
                     crate::size(frame.width.into(), frame.height.into())
                 }
+                #[cfg(target_os = "windows")]
+                SurfaceSource::D3D11(frame) => crate::size(frame.width.into(), frame.height.into()),
             };
             let size = self.orientation.displayed_size(buffer_size);
             let image_bounds = self.object_fit.get_bounds(bounds, size);

@@ -44,6 +44,7 @@ pub(crate) struct DirectXRenderer {
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
     font_info: &'static FontInfo,
+    surface_frames: OpenedFrames,
 
     width: u32,
     height: u32,
@@ -90,12 +91,15 @@ struct DirectXRenderPipelines {
     mono_sprites: PipelineState<MonochromeSprite>,
     subpixel_sprites: PipelineState<SubpixelSprite>,
     poly_sprites: PipelineState<PolychromeSprite>,
+    surfaces: PipelineState<SurfaceSprite>,
 }
 
 struct DirectXGlobalElements {
     global_params_buffer: Option<ID3D11Buffer>,
     batch_params_buffer: Option<ID3D11Buffer>,
     sampler: Option<ID3D11SamplerState>,
+    /// Samples video frames without wrapping past their edges.
+    surface_sampler: Option<ID3D11SamplerState>,
 }
 
 struct Annotation<'a>(&'a ID3DUserDefinedAnnotation);
@@ -191,6 +195,7 @@ impl DirectXRenderer {
             pipelines,
             direct_composition,
             font_info: Self::get_font_info(),
+            surface_frames: OpenedFrames::default(),
             width: 1,
             height: 1,
             skip_draws: false,
@@ -343,6 +348,7 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.surface_frames = OpenedFrames::default();
         self.skip_draws = true;
         Ok(())
     }
@@ -380,6 +386,7 @@ impl DirectXRenderer {
             depth_scale,
         )?;
         self.upload_scene_buffers(scene)?;
+        self.surface_frames.begin_frame();
 
         let annotation = self
             .devices
@@ -437,7 +444,9 @@ impl DirectXRenderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => {
+                    self.draw_surfaces(range.start, &scene.surfaces[range])
+                }
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
@@ -697,6 +706,15 @@ impl DirectXRenderer {
             )?;
         }
 
+        if !scene.surfaces.is_empty() {
+            let sprites: Vec<_> = scene.surfaces.iter().map(SurfaceSprite::new).collect();
+            self.pipelines.surfaces.update_buffer(
+                &devices.device,
+                &devices.device_context,
+                &sprites,
+            )?;
+        }
+
         Ok(())
     }
 
@@ -842,9 +860,28 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
+    fn draw_surfaces(&mut self, start: usize, surfaces: &[PaintSurface]) -> Result<()> {
         if surfaces.is_empty() {
             return Ok(());
+        }
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let batch_params_buffer = self
+            .globals
+            .batch_params_buffer
+            .as_ref()
+            .context("batch params buffer missing")?;
+        let sampler = slice::from_ref(&self.globals.surface_sampler);
+        for (index, surface) in (start..).zip(surfaces) {
+            self.surface_frames
+                .draw(&devices.device, &surface.frame, |planes| {
+                    self.pipelines.surfaces.draw_planes(
+                        &devices.device_context,
+                        planes,
+                        batch_params_buffer,
+                        sampler,
+                        index as u32,
+                    )
+                });
         }
         Ok(())
     }
@@ -875,12 +912,17 @@ impl DirectXRenderer {
             .context("Failed to get gpu driver info")
             .log_err()
             .unwrap_or("Unknown Driver".to_string());
+        let d3d11 = draws_shared_frames(&devices.device).then(|| D3D11Import {
+            adapter_luid: (i64::from(desc.AdapterLuid.HighPart) << 32)
+                | i64::from(desc.AdapterLuid.LowPart),
+        });
         Ok(GpuSpecs {
             is_software_emulated,
             device_name,
             driver_name,
             driver_info: driver_version,
             dma_buf: None,
+            d3d11,
         })
     }
 
@@ -1018,6 +1060,13 @@ impl DirectXRenderPipelines {
             16,
             create_blend_state(device)?,
         )?;
+        let surfaces = PipelineState::new(
+            device,
+            "surface_pipeline",
+            ShaderModule::Surface,
+            4,
+            create_blend_state(device)?,
+        )?;
         let opaque_quad_pipeline = OpaqueQuadPipeline::new(device)?;
 
         Ok(Self {
@@ -1031,6 +1080,7 @@ impl DirectXRenderPipelines {
             mono_sprites,
             subpixel_sprites,
             poly_sprites,
+            surfaces,
         })
     }
 }
@@ -1063,28 +1113,14 @@ impl DirectXGlobalElements {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
 
-        let sampler = unsafe {
-            let desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
-                AddressV: D3D11_TEXTURE_ADDRESS_WRAP,
-                AddressW: D3D11_TEXTURE_ADDRESS_WRAP,
-                MipLODBias: 0.0,
-                MaxAnisotropy: 1,
-                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
-                BorderColor: [0.0; 4],
-                MinLOD: 0.0,
-                MaxLOD: D3D11_FLOAT32_MAX,
-            };
-            let mut output = None;
-            device.CreateSamplerState(&desc, Some(&mut output))?;
-            output
-        };
+        let sampler = create_sampler(device, D3D11_TEXTURE_ADDRESS_WRAP)?;
+        let surface_sampler = create_sampler(device, D3D11_TEXTURE_ADDRESS_CLAMP)?;
 
         Ok(Self {
             global_params_buffer,
             batch_params_buffer,
             sampler,
+            surface_sampler,
         })
     }
 }
@@ -1099,6 +1135,38 @@ struct GlobalParams {
     is_bgr: u32,
     depth_scale: f32,
     _pad: [u32; 2],
+}
+
+/// A surface as the surface shader reads it.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+struct SurfaceSprite {
+    bounds: Bounds<ScaledPixels>,
+    content_mask: Bounds<ScaledPixels>,
+    rounded_bounds: Bounds<ScaledPixels>,
+    corner_radii: Corners<ScaledPixels>,
+    texture_bounds: Bounds<f32>,
+    /// The columns of the matrix turning `(y, cb, cr, 1)` into RGB.
+    ycbcr_to_rgb: [[f32; 4]; 4],
+    rotation: u32,
+    is_mirrored: u32,
+    pad: [u32; 2],
+}
+
+impl SurfaceSprite {
+    fn new(surface: &PaintSurface) -> Self {
+        Self {
+            bounds: surface.bounds,
+            content_mask: surface.content_mask.bounds,
+            rounded_bounds: surface.rounded_bounds,
+            corner_radii: surface.corner_radii,
+            texture_bounds: surface.texture_bounds,
+            ycbcr_to_rgb: surface.frame.coding.ycbcr_to_rgb(),
+            rotation: surface.orientation.rotation as u32,
+            is_mirrored: u32::from(surface.orientation.is_mirrored),
+            pad: [0; 2],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1259,6 +1327,36 @@ impl<T> PipelineState<T> {
             device_context.VSSetShaderResources(0, Some(texture));
             device_context.PSSetShaderResources(0, Some(texture));
             device_context.DrawInstanced(4, instance_count, 0, 0);
+        }
+        Ok(())
+    }
+
+    /// Draws the instance `instance` with the luma and chroma views `planes`, and unbinds
+    /// them, so that no view stays bound once the frame's keyed mutex is released.
+    fn draw_planes(
+        &self,
+        device_context: &ID3D11DeviceContext,
+        planes: &[Option<ID3D11ShaderResourceView>; 2],
+        batch_params_buffer: &ID3D11Buffer,
+        sampler: &[Option<ID3D11SamplerState>],
+        instance: u32,
+    ) -> Result<()> {
+        self.ensure_range(instance, 1)?;
+        update_batch_start(device_context, batch_params_buffer, instance)?;
+        set_pipeline_state(
+            device_context,
+            slice::from_ref(&self.instances.view),
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            &self.vertex,
+            &self.fragment,
+            &self.blend_state,
+            &self.depth_stencil_state,
+        );
+        unsafe {
+            device_context.PSSetSamplers(1, Some(sampler));
+            device_context.PSSetShaderResources(4, Some(planes));
+            device_context.DrawInstanced(4, 1, 0, 0);
+            device_context.PSSetShaderResources(4, Some(&[None, None]));
         }
         Ok(())
     }
@@ -1508,6 +1606,49 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
+fn create_sampler(
+    device: &ID3D11Device,
+    address: D3D11_TEXTURE_ADDRESS_MODE,
+) -> Result<Option<ID3D11SamplerState>> {
+    let desc = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: address,
+        AddressV: address,
+        AddressW: address,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+        BorderColor: [0.0; 4],
+        MinLOD: 0.0,
+        MaxLOD: D3D11_FLOAT32_MAX,
+    };
+    let mut output = None;
+    unsafe { device.CreateSamplerState(&desc, Some(&mut output))? };
+    Ok(output)
+}
+
+/// Returns whether `device` opens textures other devices share and samples NV12 ones, as
+/// surfaces draw video frames.
+fn draws_shared_frames(device: &ID3D11Device) -> bool {
+    let required = (D3D11_FORMAT_SUPPORT_TEXTURE2D.0 | D3D11_FORMAT_SUPPORT_SHADER_SAMPLE.0) as u32;
+    let samples_nv12 = unsafe { device.CheckFormatSupport(DXGI_FORMAT_NV12) }
+        .is_ok_and(|support| support & required == required);
+    let mut support2 = D3D11_FEATURE_DATA_FORMAT_SUPPORT2 {
+        InFormat: DXGI_FORMAT_NV12,
+        OutFormatSupport2: 0,
+    };
+    let shares_nv12 = unsafe {
+        device.CheckFeatureSupport(
+            D3D11_FEATURE_FORMAT_SUPPORT2,
+            std::ptr::from_mut(&mut support2).cast(),
+            std::mem::size_of::<D3D11_FEATURE_DATA_FORMAT_SUPPORT2>() as u32,
+        )
+    }
+    .is_ok()
+        && support2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_SHAREABLE.0 as u32 != 0;
+    device.cast::<ID3D11Device1>().is_ok() && samples_nv12 && shares_nv12
+}
+
 #[inline]
 fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
@@ -1746,6 +1887,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        Surface,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1818,6 +1960,10 @@ pub(crate) mod shader_resources {
                 ShaderModule::PolychromeSprite => match target {
                     ShaderTarget::Vertex => POLYCHROME_SPRITE_VERTEX_BYTES,
                     ShaderTarget::Fragment => POLYCHROME_SPRITE_FRAGMENT_BYTES,
+                },
+                ShaderModule::Surface => match target {
+                    ShaderTarget::Vertex => SURFACE_VERTEX_BYTES,
+                    ShaderTarget::Fragment => SURFACE_FRAGMENT_BYTES,
                 },
             };
             Self { inner: bytes }
@@ -1899,7 +2045,269 @@ pub(crate) mod shader_resources {
                 ShaderModule::MonochromeSprite => "monochrome_sprite",
                 ShaderModule::SubpixelSprite => "subpixel_sprite",
                 ShaderModule::PolychromeSprite => "polychrome_sprite",
+                ShaderModule::Surface => "surface",
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    // `gpui::test` arrives through the glob import below and would shadow the built-in.
+    use core::prelude::v1::test;
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+
+    use windows::Win32::{
+        Graphics::Dxgi::{DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1},
+        UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
+    };
+    use windows::core::w;
+
+    use super::*;
+
+    const WIDTH: u32 = 64;
+    const HEIGHT: u32 = 32;
+    const BT601: YCbCrCoding = YCbCrCoding {
+        matrix: YCbCrMatrix::Bt601,
+        is_video_range: true,
+        bit_depth: 8,
+    };
+
+    struct Setup {
+        hwnd: HWND,
+        renderer: DirectXRenderer,
+        producer: ID3D11Device,
+        producer_context: ID3D11DeviceContext,
+    }
+
+    impl Drop for Setup {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.hwnd) }.ok();
+        }
+    }
+
+    fn setup_renderer() -> Setup {
+        let devices = DirectXDevices::new().unwrap();
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut renderer = DirectXRenderer::new(hwnd, &devices, true).unwrap();
+        renderer
+            .resize(size(DevicePixels(64), DevicePixels(64)))
+            .unwrap();
+        let mut producer = None;
+        let mut producer_context = None;
+        unsafe {
+            D3D11CreateDevice(
+                &devices.adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut producer),
+                None,
+                Some(&mut producer_context),
+            )
+        }
+        .unwrap();
+        Setup {
+            hwnd,
+            renderer,
+            producer: producer.unwrap(),
+            producer_context: producer_context.unwrap(),
+        }
+    }
+
+    /// Returns a frame in a shared texture the producer filled with `samples`, laid out as
+    /// the texture's luma rows above its chroma rows.
+    fn setup_frame<T: Copy>(
+        setup: &Setup,
+        format: DXGI_FORMAT,
+        samples: &[T],
+        coding: YCbCrCoding,
+    ) -> Arc<D3D11Frame> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: WIDTH,
+            Height: HEIGHT,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let data = D3D11_SUBRESOURCE_DATA {
+            pSysMem: samples.as_ptr().cast(),
+            SysMemPitch: WIDTH * std::mem::size_of::<T>() as u32,
+            SysMemSlicePitch: 0,
+        };
+        let mut source = None;
+        unsafe {
+            setup
+                .producer
+                .CreateTexture2D(&desc, Some(&data), Some(&mut source))
+        }
+        .unwrap();
+        let shared_desc = D3D11_TEXTURE2D_DESC {
+            MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
+                | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0) as u32,
+            ..desc
+        };
+        let mut shared = None;
+        unsafe {
+            setup
+                .producer
+                .CreateTexture2D(&shared_desc, None, Some(&mut shared))
+        }
+        .unwrap();
+        let (source, shared) = (source.unwrap(), shared.unwrap());
+        let mutex: IDXGIKeyedMutex = shared.cast().unwrap();
+        unsafe {
+            mutex.AcquireSync(0, 1000).unwrap();
+            setup.producer_context.CopyResource(&shared, &source);
+            mutex.ReleaseSync(0).unwrap();
+        }
+        let resource: IDXGIResource1 = shared.cast().unwrap();
+        let access = (DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE).0;
+        let handle = unsafe { resource.CreateSharedHandle(None, access, None) }.unwrap();
+        Arc::new(D3D11Frame {
+            width: WIDTH,
+            height: HEIGHT,
+            texture: unsafe { OwnedHandle::from_raw_handle(handle.0) },
+            coding,
+            owner: Some(Arc::new(shared)),
+        })
+    }
+
+    /// Returns the 8-bit samples of a frame black on its left half and red on its right half.
+    fn setup_black_and_red() -> Vec<u8> {
+        let luma = (0..WIDTH * HEIGHT).map(|index| if index % WIDTH < WIDTH / 2 { 16 } else { 81 });
+        let chroma = (0..WIDTH * HEIGHT / 2).map(|index| {
+            let is_red = index % WIDTH >= WIDTH / 2;
+            match (is_red, index % 2 == 0) {
+                (false, _) => 128,
+                (true, true) => 90,
+                (true, false) => 240,
+            }
+        });
+        luma.chain(chroma).collect()
+    }
+
+    fn setup_surface(frame: Arc<D3D11Frame>, bounds: Bounds<ScaledPixels>) -> PaintSurface {
+        PaintSurface {
+            order: 0,
+            bounds,
+            content_mask: ContentMask { bounds },
+            corner_radii: Corners::default(),
+            rounded_bounds: bounds,
+            texture_bounds: Bounds {
+                origin: point(0., 0.),
+                size: size(1., 1.),
+            },
+            orientation: SurfaceOrientation::default(),
+            frame,
+        }
+    }
+
+    fn setup_draw(setup: &mut Setup, surface: PaintSurface) -> image::RgbaImage {
+        let mut scene = Scene::default();
+        scene.insert_primitive(surface);
+        scene.finish();
+        setup
+            .renderer
+            .render_to_image(&scene, WindowBackgroundAppearance::Opaque)
+            .unwrap()
+    }
+
+    fn assert_near(image: &image::RgbaImage, x: u32, y: u32, expected: [u8; 3]) {
+        let actual = image.get_pixel(x, y).0;
+        let is_near = actual
+            .iter()
+            .zip(expected)
+            .all(|(actual, expected)| actual.abs_diff(expected) <= 3);
+        assert!(
+            is_near,
+            "pixel {x},{y} is {actual:?}, not near {expected:?}"
+        );
+    }
+
+    fn scaled(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: point(ScaledPixels(x), ScaledPixels(y)),
+            size: size(ScaledPixels(width), ScaledPixels(height)),
+        }
+    }
+
+    #[test]
+    fn shared_nv12_frame_draws_in_its_colours_through_the_bt601_matrix() {
+        let mut setup = setup_renderer();
+        let frame = setup_frame(&setup, DXGI_FORMAT_NV12, &setup_black_and_red(), BT601);
+        let image = setup_draw(&mut setup, setup_surface(frame, scaled(0., 0., 64., 32.)));
+        assert_near(&image, 8, 16, [0, 0, 0]);
+        assert_near(&image, 56, 16, [255, 0, 0]);
+        assert_near(&image, 32, 48, [255, 255, 255]);
+    }
+
+    #[test]
+    fn quarter_turned_frame_shows_its_left_half_on_top_inside_its_rounded_corners() {
+        let mut setup = setup_renderer();
+        let frame = setup_frame(&setup, DXGI_FORMAT_NV12, &setup_black_and_red(), BT601);
+        let mut surface = setup_surface(frame, scaled(0., 0., 32., 64.));
+        surface.orientation.rotation = SurfaceRotation::Clockwise90;
+        surface.corner_radii = Corners::all(ScaledPixels(16.));
+        let image = setup_draw(&mut setup, surface);
+        assert_near(&image, 16, 16, [0, 0, 0]);
+        assert_near(&image, 16, 48, [255, 0, 0]);
+        assert_near(&image, 0, 0, [255, 255, 255]);
+        assert_near(&image, 31, 63, [255, 255, 255]);
+    }
+
+    #[test]
+    fn shared_p010_frame_draws_its_ten_bit_samples() {
+        let mut setup = setup_renderer();
+        let samples: Vec<u16> = setup_black_and_red()
+            .into_iter()
+            .map(|sample| (u16::from(sample) << 2) << 6)
+            .collect();
+        let coding = YCbCrCoding {
+            bit_depth: 10,
+            ..BT601
+        };
+        let frame = setup_frame(&setup, DXGI_FORMAT_P010, &samples, coding);
+        let image = setup_draw(&mut setup, setup_surface(frame, scaled(0., 0., 64., 32.)));
+        assert_near(&image, 8, 16, [0, 0, 0]);
+        assert_near(&image, 56, 16, [255, 0, 0]);
+    }
+
+    #[test]
+    fn nv12_frame_with_a_ten_bit_coding_draws_nothing() {
+        let mut setup = setup_renderer();
+        let coding = YCbCrCoding {
+            bit_depth: 10,
+            ..BT601
+        };
+        let frame = setup_frame(&setup, DXGI_FORMAT_NV12, &setup_black_and_red(), coding);
+        let image = setup_draw(&mut setup, setup_surface(frame, scaled(0., 0., 64., 32.)));
+        assert_near(&image, 8, 16, [255, 255, 255]);
     }
 }

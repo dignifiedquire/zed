@@ -1180,7 +1180,42 @@ pub struct PaintSurface {
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub frame: std::sync::Arc<DmaBufFrame>,
+    #[cfg(target_os = "windows")]
+    pub frame: std::sync::Arc<D3D11Frame>,
 }
+
+/// A video frame in a Direct3D 11 texture other devices open: NV12, or P010 for samples
+/// deeper than 8 bits.
+///
+/// The producer writes the texture while it holds the texture's keyed mutex with key 0, and
+/// has finished when it hands the frame over. A surface draws the frame under the same key.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+pub struct D3D11Frame {
+    /// The width of the luma plane in samples.
+    pub width: u32,
+    /// The height of the luma plane in samples.
+    pub height: u32,
+    /// An NT handle of the texture, created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` and
+    /// `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX` at exactly the frame's size.
+    pub texture: std::os::windows::io::OwnedHandle,
+    /// How the samples code colour.
+    pub coding: YCbCrCoding,
+    /// The value kept alive while the frame may be drawn, such as the producer's texture.
+    pub owner: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+/// Two frames are equal only when they are the same frame, as their producer may write the
+/// texture again once both are dropped.
+#[cfg(target_os = "windows")]
+impl PartialEq for D3D11Frame {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Eq for D3D11Frame {}
 
 /// A video frame in DMA-BUFs: a luma plane, and a chroma plane of interleaved Cb and Cr
 /// samples at half the width and height, as decoders export NV12.

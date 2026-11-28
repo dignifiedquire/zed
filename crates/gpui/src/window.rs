@@ -5730,7 +5730,8 @@ impl Window {
         target_os = "macos",
         target_os = "ios",
         target_os = "linux",
-        target_os = "freebsd"
+        target_os = "freebsd",
+        target_os = "windows"
     ))]
     pub fn paint_surface(
         &mut self,
@@ -5783,6 +5784,10 @@ impl Window {
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             frame: match source {
                 crate::SurfaceSource::DmaBuf(frame) => frame,
+            },
+            #[cfg(target_os = "windows")]
+            frame: match source {
+                crate::SurfaceSource::D3D11(frame) => frame,
             },
         });
     }

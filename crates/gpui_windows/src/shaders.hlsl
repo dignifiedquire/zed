@@ -1370,3 +1370,77 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Surfaces
+**
+*/
+
+struct SurfaceSprite {
+    Bounds bounds;
+    Bounds content_mask;
+    // The bounds whose corners `corner_radii` round.
+    Bounds rounded_bounds;
+    Corners corner_radii;
+    // The part of the frame the bounds show, in fractions of its size as displayed.
+    Bounds texture_bounds;
+    // The columns of the matrix turning `(y, cb, cr, 1)` into RGB.
+    float4 ycbcr_to_rgb[4];
+    // The clockwise quarter turns of the frame.
+    uint rotation;
+    uint is_mirrored;
+    uint2 pad;
+};
+
+struct SurfaceFragmentInput {
+    float4 position: SV_Position;
+    float2 texture_position: TEXCOORD0;
+    nointerpolation uint surface_id: TEXCOORD1;
+};
+
+StructuredBuffer<SurfaceSprite> surface_sprites: register(t1);
+Texture2D<float> t_luma: register(t4);
+Texture2D<float2> t_chroma: register(t5);
+SamplerState s_surface: register(s1);
+
+SurfaceFragmentInput surface_vertex(uint vertex_id: SV_VertexID, uint instance_id: SV_InstanceID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    uint surface_id = batch_start_index + instance_id;
+    SurfaceSprite surface = surface_sprites[surface_id];
+    ClippedVertex vertex = clip_to_mask(unit_vertex, surface.bounds, surface.content_mask);
+    // The vertex's position within the unclipped bounds maps into the part of the
+    // displayed frame it shows.
+    float2 displayed = surface.texture_bounds.origin + vertex.unit_vertex * surface.texture_bounds.size;
+    // Undo the clockwise turn, then the left-to-right flip, to find the frame's point
+    // that shows at this displayed point.
+    float2 position = displayed;
+    if (surface.rotation == 1u) {
+        position = float2(displayed.y, 1.0 - displayed.x);
+    } else if (surface.rotation == 2u) {
+        position = 1.0 - displayed;
+    } else if (surface.rotation == 3u) {
+        position = float2(1.0 - displayed.y, displayed.x);
+    }
+    if (surface.is_mirrored != 0u) {
+        position.x = 1.0 - position.x;
+    }
+
+    SurfaceFragmentInput output;
+    output.position = to_device_position_impl(vertex.position);
+    output.texture_position = position;
+    output.surface_id = surface_id;
+    return output;
+}
+
+float4 surface_fragment(SurfaceFragmentInput input): SV_Target {
+    SurfaceSprite surface = surface_sprites[input.surface_id];
+    float y = t_luma.SampleLevel(s_surface, input.texture_position, 0.0);
+    float2 cb_cr = t_chroma.SampleLevel(s_surface, input.texture_position, 0.0);
+    float4 color = surface.ycbcr_to_rgb[0] * y
+        + surface.ycbcr_to_rgb[1] * cb_cr.x
+        + surface.ycbcr_to_rgb[2] * cb_cr.y
+        + surface.ycbcr_to_rgb[3];
+    float distance = quad_sdf(input.position.xy, surface.rounded_bounds, surface.corner_radii);
+    return float4(saturate(color.rgb), saturate(0.5 - distance));
+}
