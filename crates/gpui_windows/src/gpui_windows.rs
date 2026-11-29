@@ -11,6 +11,7 @@ mod directx_renderer;
 mod directx_surfaces;
 mod dispatcher;
 mod display;
+mod drag_source;
 mod events;
 mod keyboard;
 mod platform;

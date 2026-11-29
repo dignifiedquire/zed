@@ -91,6 +91,7 @@ pub struct WindowsWindowState {
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
     pub mouse_position: Cell<Point<Pixels>>,
+    pub(crate) file_drag: FileDrag,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -193,6 +194,7 @@ impl WindowsWindowState {
             direct_manipulation,
             a11y: RefCell::new(None),
             mouse_position: Cell::new(Point::default()),
+            file_drag: FileDrag::default(),
         })
     }
 
@@ -1090,6 +1092,35 @@ impl PlatformWindow for WindowsWindow {
         self.0.update_ime_position(self.0.hwnd, caret_position);
     }
 
+    fn can_start_external_drag(&self) -> bool {
+        true
+    }
+
+    fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+        let ExternalDragPayload::Files(paths) = payload;
+        if paths.entries().is_empty() {
+            return false;
+        }
+        if !self.state.file_drag.queue(paths) {
+            return false;
+        }
+        // GPUI calls this inside its input callback. The shell's modal drag
+        // loop must not run there, so a posted message starts it.
+        let posted = unsafe {
+            PostMessageW(
+                Some(self.0.hwnd),
+                WM_GPUI_START_DRAG,
+                WPARAM(self.0.validation_number),
+                LPARAM(0),
+            )
+        };
+        if posted.log_err().is_none() {
+            self.state.file_drag.end();
+            return false;
+        }
+        true
+    }
+
     fn play_system_bell(&self) {
         // MB_OK: The sound specified as the Windows Default Beep sound.
         let _ = unsafe { MessageBeep(MB_OK) };
@@ -1306,6 +1337,50 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
 
         Ok(())
     }
+}
+
+/// The files a window hands to the shell, from the queue to the end of the
+/// modal drag loop.
+#[derive(Default)]
+pub(crate) struct FileDrag(Cell<FileDragState>);
+
+impl FileDrag {
+    /// Queues `paths`, and returns false while another drag waits or runs.
+    fn queue(&self, paths: &FileDragPaths) -> bool {
+        match self.0.replace(FileDragState::Pending(paths.clone())) {
+            FileDragState::Idle => true,
+            previous => {
+                self.0.set(previous);
+                false
+            }
+        }
+    }
+
+    /// Takes the queued paths and marks their drag as running.
+    pub(crate) fn start(&self) -> Option<FileDragPaths> {
+        match self.0.replace(FileDragState::Running) {
+            FileDragState::Pending(paths) => Some(paths),
+            previous => {
+                self.0.set(previous);
+                None
+            }
+        }
+    }
+
+    /// Ends the queued or running drag.
+    pub(crate) fn end(&self) {
+        self.0.set(FileDragState::Idle);
+    }
+}
+
+#[derive(Default)]
+enum FileDragState {
+    #[default]
+    Idle,
+    /// The files wait for the posted [`WM_GPUI_START_DRAG`].
+    Pending(FileDragPaths),
+    /// The shell's modal drag loop runs.
+    Running,
 }
 
 #[derive(Debug, Clone)]
@@ -1727,9 +1802,33 @@ fn is_cloaked(hwnd: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ClickState;
-    use gpui::{DevicePixels, MouseButton, point};
-    use std::time::Duration;
+    use super::{ClickState, FileDrag};
+    use gpui::{DevicePixels, FileDragPaths, MouseButton, point};
+    use std::{path::PathBuf, time::Duration};
+
+    fn paths(name: &str) -> FileDragPaths {
+        FileDragPaths::new([(PathBuf::from(name), false)])
+    }
+
+    #[test]
+    fn queued_paths_start_a_single_drag() {
+        let drag = FileDrag::default();
+        assert!(drag.queue(&paths("a.txt")));
+        assert_eq!(drag.start(), Some(paths("a.txt")));
+        assert_eq!(drag.start(), None);
+    }
+
+    #[test]
+    fn second_drag_is_refused_until_the_first_ends() {
+        let drag = FileDrag::default();
+        assert!(drag.queue(&paths("a.txt")));
+        assert!(!drag.queue(&paths("b.txt")));
+        assert_eq!(drag.start(), Some(paths("a.txt")));
+        assert!(!drag.queue(&paths("b.txt")));
+        drag.end();
+        assert!(drag.queue(&paths("b.txt")));
+        assert_eq!(drag.start(), Some(paths("b.txt")));
+    }
 
     #[test]
     fn test_double_click_interval() {

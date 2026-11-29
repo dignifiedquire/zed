@@ -7758,6 +7758,7 @@ dependencies = [
  "raw-window-handle",
  "scheduler",
  "smallvec",
+ "tempfile",
  "uuid",
  "windows 0.62.2",
  "windows-core 0.62.2",
