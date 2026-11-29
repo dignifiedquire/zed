@@ -1098,7 +1098,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
         let ExternalDragPayload::Files(paths) = payload;
-        if paths.entries().is_empty() {
+        // Only a held button starts the shell's drag, as on macOS and Wayland,
+        // so events a test synthesizes never drop files where the cursor is.
+        let is_pressed = unsafe { GetKeyState(VK_LBUTTON.0 as i32) } < 0;
+        if paths.entries().is_empty() || !is_pressed {
             return false;
         }
         if !self.state.file_drag.queue(paths) {
