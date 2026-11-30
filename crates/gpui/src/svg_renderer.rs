@@ -213,6 +213,12 @@ impl SvgRenderer {
                 select_font: font_resolver,
                 select_fallback: fallback_selection,
             },
+            // usvg's default reads any file an `<image>` names, so an SVG from
+            // elsewhere could draw private files or read a device without end.
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_string: Box::new(|_, _| None),
+            },
             ..Default::default()
         };
         Self {
@@ -625,6 +631,38 @@ mod tests {
         )?;
 
         assert_eq!(image.size(0), Size::new(DevicePixels(24), DevicePixels(12)));
+        Ok(())
+    }
+
+    #[test]
+    fn image_hrefs_load_data_urls_but_no_files() -> Result<()> {
+        let red_square = "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'>\
+            <rect width='8' height='8' fill='red'/></svg>";
+        let path = std::env::temp_dir().join(format!(
+            "gpui-svg-renderer-{}-image.svg",
+            std::process::id()
+        ));
+        std::fs::write(&path, red_square)?;
+        let data_url = red_square
+            .replace('<', "%3C")
+            .replace('>', "%3E")
+            .replace(' ', "%20");
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+                <image width="8" height="8" href="{}"/>
+                <image x="8" width="8" height="8" href="data:image/svg+xml,{data_url}"/>
+            </svg>"#,
+            path.display()
+        );
+
+        let pixmap =
+            SvgRenderer::new(Arc::new(())).render_pixmap(svg.as_bytes(), SvgSize::ScaleFactor(1.));
+        std::fs::remove_file(&path)?;
+        let pixmap = pixmap?;
+
+        let color = |x| pixmap.pixel(x, 4).map(|pixel| (pixel.red(), pixel.alpha()));
+        assert_eq!(color(4), Some((0, 0)));
+        assert_eq!(color(12), Some((255, 255)));
         Ok(())
     }
 
