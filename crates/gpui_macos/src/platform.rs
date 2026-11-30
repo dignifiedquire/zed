@@ -252,13 +252,13 @@ impl MacPlatform {
             menu_command: None,
             validate_menu_command: None,
             will_open_menu: None,
-            menu_actions: MenuActions::starting_at(0),
+            menu_actions: MenuActions::new(0),
             open_urls: None,
             finish_launching: None,
             dock_menu: None,
             // The Dock menu's tags count up from the lowest tag, so they never
             // meet the menu bar's.
-            dock_menu_actions: MenuActions::starting_at(NSInteger::MIN),
+            dock_menu_actions: MenuActions::new(NSInteger::MIN),
             on_keyboard_layout_change: None,
             thermal_observer: None,
             power_mode_observer: None,
@@ -1190,7 +1190,7 @@ impl Platform for MacPlatform {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
             let mut state = self.0.lock();
             let actions = &mut state.menu_actions;
-            actions.clear();
+            actions.start_build();
             let delegate: *mut AnyObject = msg_send![app, delegate];
             let menu = self.create_menu_bar(&menus, delegate, actions, keymap);
             drop(state);
@@ -1208,7 +1208,7 @@ impl Platform for MacPlatform {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
             let mut state = self.0.lock();
             let actions = &mut state.dock_menu_actions;
-            actions.clear();
+            actions.start_build();
             let delegate: *mut AnyObject = msg_send![app, delegate];
             state.dock_menu = Some(self.create_dock_menu(menu, delegate, actions, keymap));
         }
@@ -1570,35 +1570,40 @@ extern "C-unwind" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls
 
 /// The actions of a menu's items, found by the items' tags.
 struct MenuActions {
-    actions: Vec<Box<dyn Action>>,
-    /// The tag of the first action. Clearing moves it past the old tags, so an
-    /// item of a replaced menu finds no action.
+    previous: Vec<Box<dyn Action>>,
+    current: Vec<Box<dyn Action>>,
+    /// The tag of the first action, counting on through `previous` and then
+    /// `current`. Tags never repeat, so an older build's tag finds nothing.
     first_tag: NSInteger,
 }
 
 impl MenuActions {
-    fn starting_at(first_tag: NSInteger) -> Self {
+    fn new(first_tag: NSInteger) -> Self {
         Self {
-            actions: Vec::new(),
+            previous: Vec::new(),
+            current: Vec::new(),
             first_tag,
         }
     }
 
-    fn clear(&mut self) {
-        self.first_tag += self.actions.len() as NSInteger;
-        self.actions.clear();
+    /// Starts the actions of a new build. The previous build's actions stay
+    /// until the next build, so a menu still open while it is replaced works.
+    fn start_build(&mut self) {
+        self.first_tag += self.previous.len() as NSInteger;
+        self.previous = std::mem::take(&mut self.current);
     }
 
     /// Stores the action of a new item and returns the item's tag.
     fn push(&mut self, action: Box<dyn Action>) -> NSInteger {
-        let tag = self.first_tag + self.actions.len() as NSInteger;
-        self.actions.push(action);
+        let tag = self.first_tag + (self.previous.len() + self.current.len()) as NSInteger;
+        self.current.push(action);
         tag
     }
 
     fn get(&self, tag: NSInteger) -> Option<&dyn Action> {
         let index = usize::try_from(tag.checked_sub(self.first_tag)?).ok()?;
-        self.actions.get(index).map(|action| action.as_ref())
+        let action = self.previous.iter().chain(&self.current).nth(index)?;
+        Some(action.as_ref())
     }
 }
 
@@ -1730,26 +1735,30 @@ mod tests {
     gpui::actions!(menu_actions_test, [Open, Close]);
 
     #[test]
-    fn menu_bar_rebuilds_keep_only_their_own_actions_and_the_dock_menus() {
-        let mut menu_bar = MenuActions::starting_at(0);
-        let mut dock_menu = MenuActions::starting_at(NSInteger::MIN);
-        let dock_tag = dock_menu.push(Close.boxed_clone());
-        let replaced_tag = menu_bar.push(Close.boxed_clone());
-
-        let mut tags = Vec::new();
-        for _ in 0..3 {
-            menu_bar.clear();
-            tags = vec![
-                menu_bar.push(Open.boxed_clone()),
-                menu_bar.push(Close.boxed_clone()),
-            ];
-        }
-
+    fn menus_keep_working_through_one_rebuild_and_hold_at_most_two_builds() {
         let name = |action: Option<&dyn Action>| action.map(|action| action.name());
-        assert_eq!(menu_bar.actions.len(), 2);
-        assert_eq!(name(menu_bar.get(tags[0])), Some(Open.name()));
-        assert_eq!(name(menu_bar.get(tags[1])), Some(Close.name()));
-        assert_eq!(name(menu_bar.get(replaced_tag)), None);
+        let mut menu_bar = MenuActions::new(0);
+        let mut dock_menu = MenuActions::new(NSInteger::MIN);
+        dock_menu.start_build();
+        let dock_tag = dock_menu.push(Close.boxed_clone());
+        menu_bar.start_build();
+        let open_tag = menu_bar.push(Open.boxed_clone());
+
+        menu_bar.start_build();
+        let close_tag = menu_bar.push(Close.boxed_clone());
+        assert_eq!(name(menu_bar.get(open_tag)), Some(Open.name()));
+        assert_eq!(name(menu_bar.get(close_tag)), Some(Close.name()));
+
+        menu_bar.start_build();
+        assert_eq!(name(menu_bar.get(open_tag)), None);
+        assert_eq!(name(menu_bar.get(close_tag)), Some(Close.name()));
+
+        for _ in 0..100 {
+            menu_bar.start_build();
+            menu_bar.push(Open.boxed_clone());
+            menu_bar.push(Close.boxed_clone());
+        }
+        assert_eq!(menu_bar.previous.len() + menu_bar.current.len(), 4);
         assert_eq!(name(menu_bar.get(dock_tag)), None);
         assert_eq!(name(dock_menu.get(dock_tag)), Some(Close.name()));
     }
