@@ -188,10 +188,11 @@ pub(crate) struct MacPlatformState {
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
-    menu_actions: Vec<Box<dyn Action>>,
+    menu_actions: MenuActions,
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     finish_launching: Option<Box<dyn FnOnce()>>,
     dock_menu: Option<Retained<NSMenu>>,
+    dock_menu_actions: MenuActions,
     menus: Option<Vec<OwnedMenu>>,
     keyboard_mapper: Rc<MacKeyboardMapper>,
     /// Mirrors `[NSCursor setHiddenUntilMouseMoves:]` state, which AppKit doesn't expose.
@@ -251,10 +252,13 @@ impl MacPlatform {
             menu_command: None,
             validate_menu_command: None,
             will_open_menu: None,
-            menu_actions: Default::default(),
+            menu_actions: MenuActions::starting_at(0),
             open_urls: None,
             finish_launching: None,
             dock_menu: None,
+            // The Dock menu's tags count up from the lowest tag, so they never
+            // meet the menu bar's.
+            dock_menu_actions: MenuActions::starting_at(NSInteger::MIN),
             on_keyboard_layout_change: None,
             thermal_observer: None,
             power_mode_observer: None,
@@ -274,7 +278,7 @@ impl MacPlatform {
         &self,
         menus: &Vec<Menu>,
         delegate: *mut AnyObject,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut MenuActions,
         keymap: &Keymap,
     ) -> Retained<NSMenu> {
         unsafe {
@@ -315,7 +319,7 @@ impl MacPlatform {
         &self,
         menu_items: Vec<MenuItem>,
         delegate: *mut AnyObject,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut MenuActions,
         keymap: &Keymap,
     ) -> Retained<NSMenu> {
         unsafe {
@@ -333,7 +337,7 @@ impl MacPlatform {
         &self,
         item: &MenuItem,
         delegate: *mut AnyObject,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut MenuActions,
         keymap: &Keymap,
     ) -> Retained<NSMenuItem> {
         static DEFAULT_CONTEXT: OnceLock<Vec<KeyContext>> = OnceLock::new();
@@ -439,9 +443,7 @@ impl MacPlatform {
                     }
                     item.setEnabled(!disabled);
 
-                    let tag = actions.len() as NSInteger;
-                    item.setTag(tag);
-                    actions.push(action.boxed_clone());
+                    item.setTag(actions.push(action.boxed_clone()));
                     item
                 }
                 MenuItem::Submenu(Menu {
@@ -1188,6 +1190,7 @@ impl Platform for MacPlatform {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
             let mut state = self.0.lock();
             let actions = &mut state.menu_actions;
+            actions.clear();
             let delegate: *mut AnyObject = msg_send![app, delegate];
             let menu = self.create_menu_bar(&menus, delegate, actions, keymap);
             drop(state);
@@ -1204,7 +1207,8 @@ impl Platform for MacPlatform {
         unsafe {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
             let mut state = self.0.lock();
-            let actions = &mut state.menu_actions;
+            let actions = &mut state.dock_menu_actions;
+            actions.clear();
             let delegate: *mut AnyObject = msg_send![app, delegate];
             state.dock_menu = Some(self.create_dock_menu(menu, delegate, actions, keymap));
         }
@@ -1564,6 +1568,40 @@ extern "C-unwind" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls
     }
 }
 
+/// The actions of a menu's items, found by the items' tags.
+struct MenuActions {
+    actions: Vec<Box<dyn Action>>,
+    /// The tag of the first action. Clearing moves it past the old tags, so an
+    /// item of a replaced menu finds no action.
+    first_tag: NSInteger,
+}
+
+impl MenuActions {
+    fn starting_at(first_tag: NSInteger) -> Self {
+        Self {
+            actions: Vec::new(),
+            first_tag,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.first_tag += self.actions.len() as NSInteger;
+        self.actions.clear();
+    }
+
+    /// Stores the action of a new item and returns the item's tag.
+    fn push(&mut self, action: Box<dyn Action>) -> NSInteger {
+        let tag = self.first_tag + self.actions.len() as NSInteger;
+        self.actions.push(action);
+        tag
+    }
+
+    fn get(&self, tag: NSInteger) -> Option<&dyn Action> {
+        let index = usize::try_from(tag.checked_sub(self.first_tag)?).ok()?;
+        self.actions.get(index).map(|action| action.as_ref())
+    }
+}
+
 extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyObject) {
     unsafe {
         let platform = get_mac_platform(this);
@@ -1574,8 +1612,8 @@ extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyOb
             } else {
                 msg_send![item, tag]
             };
-            let index = tag as usize;
-            if let Some(action) = lock.menu_actions.get(index) {
+            let action = lock.menu_actions.get(tag);
+            if let Some(action) = action.or_else(|| lock.dock_menu_actions.get(tag)) {
                 let action = action.boxed_clone();
                 drop(lock);
                 callback(&*action);
@@ -1596,8 +1634,8 @@ extern "C-unwind" fn validate_menu_item(this: &AnyObject, _: Sel, item: *mut Any
             } else {
                 msg_send![item, tag]
             };
-            let index = tag as usize;
-            if let Some(action) = lock.menu_actions.get(index) {
+            let action = lock.menu_actions.get(tag);
+            if let Some(action) = action.or_else(|| lock.dock_menu_actions.get(tag)) {
                 let action = action.boxed_clone();
                 drop(lock);
                 result = callback(action.as_ref());
@@ -1683,4 +1721,36 @@ unsafe extern "C" {
     pub(super) static kTISPropertyInputSourceIsASCIICapable: CFStringRef;
     pub(super) static kTISPropertyInputSourceType: CFStringRef;
     pub(super) static kTISTypeKeyboardInputMode: CFStringRef;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    gpui::actions!(menu_actions_test, [Open, Close]);
+
+    #[test]
+    fn menu_bar_rebuilds_keep_only_their_own_actions_and_the_dock_menus() {
+        let mut menu_bar = MenuActions::starting_at(0);
+        let mut dock_menu = MenuActions::starting_at(NSInteger::MIN);
+        let dock_tag = dock_menu.push(Close.boxed_clone());
+        let replaced_tag = menu_bar.push(Close.boxed_clone());
+
+        let mut tags = Vec::new();
+        for _ in 0..3 {
+            menu_bar.clear();
+            tags = vec![
+                menu_bar.push(Open.boxed_clone()),
+                menu_bar.push(Close.boxed_clone()),
+            ];
+        }
+
+        let name = |action: Option<&dyn Action>| action.map(|action| action.name());
+        assert_eq!(menu_bar.actions.len(), 2);
+        assert_eq!(name(menu_bar.get(tags[0])), Some(Open.name()));
+        assert_eq!(name(menu_bar.get(tags[1])), Some(Close.name()));
+        assert_eq!(name(menu_bar.get(replaced_tag)), None);
+        assert_eq!(name(menu_bar.get(dock_tag)), None);
+        assert_eq!(name(dock_menu.get(dock_tag)), Some(Close.name()));
+    }
 }
